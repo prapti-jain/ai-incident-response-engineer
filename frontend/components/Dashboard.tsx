@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import InjectPanel from "@/components/InjectPanel";
 import LogStream from "@/components/LogStream";
@@ -17,21 +17,32 @@ import type { ChartPoint, RecentLog } from "@/lib/types";
 const METRICS_POLL_MS = 3000;
 const LOGS_POLL_MS = 2000;
 const HEALTH_POLL_MS = 10000;
+// Free backends sleep when idle, so failures stay "waking" for this long.
+const WAKE_GRACE_MS = 120000;
 
-type ServiceHealth = {
-  telemetry: boolean;
-  serviceA: boolean;
-  serviceB: boolean;
+type Status = "up" | "waking" | "down";
+
+const DOT_COLOR: Record<Status, string> = {
+  up: "bg-[#4ade80]",
+  waking: "bg-[#fbbf24] animate-pulse",
+  down: "bg-[#f87171]",
 };
 
-function StatusDot({ ok, label }: { ok: boolean; label: string }) {
+type ServiceHealth = {
+  telemetry: Status;
+  serviceA: Status;
+  serviceB: Status;
+};
+
+function StatusDot({ status, label }: { status: Status; label: string }) {
   return (
     <span className="inline-flex items-center gap-1.5 text-xs text-[#9ca3af]">
       <span
-        className={`inline-block h-1.5 w-1.5 rounded-full ${ok ? "bg-[#4ade80]" : "bg-[#f87171]"}`}
+        className={`inline-block h-1.5 w-1.5 rounded-full ${DOT_COLOR[status]}`}
         aria-hidden
       />
       {label}
+      {status === "waking" && " (waking up)"}
     </span>
   );
 }
@@ -44,10 +55,11 @@ export default function Dashboard() {
   const [metricsError, setMetricsError] = useState<string | null>(null);
   const [logsError, setLogsError] = useState<string | null>(null);
   const [health, setHealth] = useState<ServiceHealth>({
-    telemetry: false,
-    serviceA: false,
-    serviceB: false,
+    telemetry: "waking",
+    serviceA: "waking",
+    serviceB: "waking",
   });
+  const failingSince = useRef<Partial<Record<keyof ServiceHealth, number>>>({});
   const [toast, setToast] = useState<string | null>(null);
 
   const pollMetrics = useCallback(async () => {
@@ -75,12 +87,26 @@ export default function Dashboard() {
   }, []);
 
   const pollHealth = useCallback(async () => {
-    const [telemetry, serviceA, serviceB] = await Promise.all([
-      checkHealth("telemetry"),
-      checkHealth("service-a"),
-      checkHealth("service-b"),
+    const check = async (
+      key: keyof ServiceHealth,
+      service: Parameters<typeof checkHealth>[0],
+    ) => {
+      failingSince.current[key] ??= Date.now();
+      const ok = await checkHealth(service);
+      if (ok) delete failingSince.current[key];
+      const since = failingSince.current[key] ?? Date.now();
+      const status: Status = ok
+        ? "up"
+        : Date.now() - since < WAKE_GRACE_MS
+          ? "waking"
+          : "down";
+      setHealth((prev) => ({ ...prev, [key]: status }));
+    };
+    await Promise.all([
+      check("telemetry", "telemetry"),
+      check("serviceA", "service-a"),
+      check("serviceB", "service-b"),
     ]);
-    setHealth({ telemetry, serviceA, serviceB });
   }, []);
 
   useEffect(() => {
@@ -119,9 +145,9 @@ export default function Dashboard() {
         <div className="flex flex-col items-end gap-2">
           <AppNav current="dashboard" />
           <div className="flex flex-wrap gap-4">
-            <StatusDot ok={health.telemetry} label="telemetry" />
-            <StatusDot ok={health.serviceA} label="service-a" />
-            <StatusDot ok={health.serviceB} label="service-b" />
+            <StatusDot status={health.telemetry} label="telemetry" />
+            <StatusDot status={health.serviceA} label="service-a" />
+            <StatusDot status={health.serviceB} label="service-b" />
           </div>
         </div>
       </header>
